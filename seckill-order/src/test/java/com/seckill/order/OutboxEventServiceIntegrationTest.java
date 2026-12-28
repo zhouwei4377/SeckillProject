@@ -5,11 +5,13 @@ import com.seckill.order.entity.OutboxEvent;
 import com.seckill.order.mapper.OutboxEventMapper;
 import com.seckill.order.service.OutboxEventService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Assertions;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.MySQLContainer;
@@ -17,7 +19,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
-import java.util.Map;
+import java.util.Collections;
 
 @SpringBootTest(
         properties = {
@@ -53,6 +55,26 @@ public class OutboxEventServiceIntegrationTest {
     @Autowired
     private OutboxEventMapper outboxEventMapper;
 
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @BeforeEach
+    void createOutboxSchema() {
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS outbox_event (" +
+                "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY," +
+                "aggregate_type VARCHAR(64) NOT NULL," +
+                "aggregate_id VARCHAR(64) NOT NULL," +
+                "event_type VARCHAR(64) NOT NULL," +
+                "payload JSON NOT NULL," +
+                "status TINYINT NOT NULL DEFAULT 0," +
+                "retries INT NOT NULL DEFAULT 0," +
+                "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP," +
+                "updated_at DATETIME NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP," +
+                "last_error VARCHAR(512) NULL," +
+                "UNIQUE KEY uk_outbox_aggregate_event (aggregate_type, aggregate_id, event_type))");
+        jdbcTemplate.update("DELETE FROM outbox_event");
+    }
+
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", () -> mysql.getJdbcUrl());
@@ -66,14 +88,17 @@ public class OutboxEventServiceIntegrationTest {
 
     @Test
     void shouldPersistOutboxEvent_whenPublishingOrderEvent() {
-        outboxEventService.publish("order", "1001", SeckillConstants.TOPIC_ORDER_CREATE, Map.of("orderId", 1001L));
+        outboxEventService.publish("order", "1001", SeckillConstants.TOPIC_ORDER_CREATE,
+                Collections.<String, Object>singletonMap("orderId", 1001L));
+        outboxEventService.publish("order", "1001", SeckillConstants.TOPIC_ORDER_CREATE,
+                Collections.<String, Object>singletonMap("orderId", 1001L));
 
-        OutboxEvent saved = outboxEventMapper.selectList(null).stream()
+        java.util.List<OutboxEvent> savedEvents = outboxEventMapper.selectList(null).stream()
                 .filter(event -> "1001".equals(event.getAggregateId()))
-                .findFirst()
-                .orElse(null);
+                .collect(java.util.stream.Collectors.toList());
 
-        Assertions.assertNotNull(saved);
+        Assertions.assertEquals(1, savedEvents.size());
+        OutboxEvent saved = savedEvents.get(0);
         Assertions.assertEquals(0, saved.getStatus());
         Assertions.assertTrue(saved.getPayload().contains("orderId"));
     }

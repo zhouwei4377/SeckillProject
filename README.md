@@ -2,7 +2,7 @@
 
 ## 📋 项目介绍
 
-一个基于Spring Cloud、Nacos、Redis、Kafka等技术栈实现的**生产级别高并发秒杀系统**。
+一个基于 Spring Cloud、Nacos、Redis、Kafka 等技术栈实现的高并发秒杀系统参考项目，包含部分生产化设计。**当前代码尚未完成真实生产环境验收，不应直接承载真实交易流量。**
 
 ### 核心特性
 
@@ -147,10 +147,7 @@
 
 ## 📊 性能指标
 
-- **单机QPS**: 10000+
-- **集群QPS**: 100000+
-- **P99延迟**: <100ms
-- **可用性**: 99.95%
+仓库目前没有可复现的压测报告或 SLA 验收数据；请勿将任何 QPS、P99 或可用性数字用于容量承诺。上线前应在目标部署环境中完成压测和故障演练。
 
 ## 🛠️ 快速开始
 
@@ -172,8 +169,8 @@
 git clone https://github.com/zhouwei4377/SeckillProject.git
 cd SeckillProject
 
-# 2. 编译打包
-mvn clean package -DskipTests
+# 2. 编译、测试并打包（需 Docker 才能运行 Testcontainers 集成测试）
+mvn clean verify
 
 # 3. 启动服务 (按顺序)
 # 确保 Nacos、Redis、MySQL、Kafka 已启动
@@ -198,7 +195,7 @@ curl -X GET http://localhost:8080/api/product/seckill/detail/1
 # 参加秒杀（核心接口）
 curl -X POST http://localhost:8080/api/order/seckill/participate \
   -H "Content-Type: application/json" \
-  -d '{"productId": 1, "quantity": 1, "userId": "user123"}'
+  -d '{"productId": 1, "quantity": 1, "userId": 123, "requestId": "client-generated-unique-id"}'
 
 # 查询订单状态
 curl -X GET http://localhost:8080/api/order/status/ORDER-20240801-001

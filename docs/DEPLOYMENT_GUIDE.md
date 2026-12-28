@@ -98,6 +98,8 @@
 | Kafka | 2.6+ | 9092 | 消息队列 |
 | Zookeeper | 3.4+ | 2181 | Kafka依赖 |
 | Nacos | 1.4+ | 8848 | 服务注册和配置 |
+
+> 本指南包含历史示例配置。真实部署前请以 `docs/prod-ready-runbook.md` 为准；仓库尚未完成生产验收，且 SQL migration 目前需要人工审查和执行。
 | XXL-Job Admin | 2.3+ | 8080 | 定时任务管理 |
 
 ### 安装命令

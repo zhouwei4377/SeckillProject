@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS `t_stock_change_log` (
   PRIMARY KEY (`id`),
   KEY `idx_product_id` (`product_id`),
   KEY `idx_order_id` (`order_id`),
+  UNIQUE KEY `uk_stock_change_order_type` (`order_id`, `change_type`),
   KEY `idx_create_time` (`create_time`),
   CONSTRAINT `fk_product_id` FOREIGN KEY (`product_id`) REFERENCES `t_seckill_product` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='库存变更日志表';

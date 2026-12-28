@@ -37,4 +37,11 @@ public interface SeckillProductMapper extends BaseMapper<SeckillProduct> {
             "WHERE id = #{productId} AND current_stock + #{quantity} <= initial_stock")
     int increaseStock(@Param("productId") Long productId,
                       @Param("quantity") Integer quantity);
+
+    @Update("UPDATE t_seckill_product SET status = CASE " +
+            "WHEN end_time < NOW() THEN 3 " +
+            "WHEN current_stock <= 0 THEN 4 " +
+            "WHEN start_time > NOW() THEN 1 ELSE 2 END " +
+            "WHERE deleted = 0")
+    int refreshSeckillStatus();
 }

@@ -1,35 +1,24 @@
-# Productionized Seckill Branch Status
+# Production Readiness Status
 
-This branch represents the production-oriented evolution of the original seckill demo.
+The repository contains production-oriented patterns, but it is **not yet approved for real production traffic**. The changes in progress harden the seckill order/inventory path; they do not replace staging acceptance, security review, or operational readiness work.
 
-## Included changes
-- Redis Lua atomic stock decrement and restore
-- Redis Lua service for stock operations
-- Internal product endpoints for service-to-service stock operations
-- Product/service remote call pattern using RestTemplate
-- Kafka event consumers with idempotency safeguards
-- Order payment callback endpoint
-- Dead-letter queue configuration guidance via Spring Kafka error handler
-- Compensation records and retry workflow
-- Local dependency stack via Docker Compose
-- Local validation scripts and environment-config separation
-- Test scaffolding and CI workflow ideas
+## Implemented or being hardened
 
-## Current intent
-The repository is now structured around the following production patterns:
-- atomic inventory update in Redis
-- DB-backed CAS validation to protect consistency
-- message-driven order lifecycle
-- refund/restore compensation on cancellation or failure
-- externalized env/config for production deployment
+- Redis Lua stock reservation, rollback, and restore operations keyed by order ID
+- Database stock change records and CAS inventory updates
+- Request idempotency and a per-user/product distributed lock in order creation
+- Durable order-created/cancelled events through the Outbox
+- Bounded Outbox retry and authenticated failed-event inspection/replay
+- Internal order-to-product token validation
+- Java 8 CI workflow and focused regression tests
 
-## Recommended next steps before real production deployment
-- configure real Kafka DLQ and monitor it
-- inject production secrets via environment variables or Secret manager
-- validate on staging with real MySQL/Redis/Kafka
-- add contract tests for payment callback and order-cancel flow
-- tune consumer concurrency and retry settings
-- add alerting and metrics for stock and compensation failures
+Existing databases require the SQL constraints documented in `prod-ready-runbook.md`; the repository does not currently execute migrations automatically.
 
-## Branch
-feature/prodify-inventory
+## Remaining production gates
+
+- Authenticate public user APIs; do not trust the request body's `userId`
+- Verify payment-provider signatures and amounts, and implement late-payment refund handling
+- Replace placeholder payment and scheduled-job logic with provider-backed workflows
+- Add production metrics, alerting, tracing, and tested recovery runbooks
+- Run Java 8 CI, staging load tests, concurrency/failure tests, and disaster-recovery exercises
+- Complete a security review and validate secrets, network policies, TLS, backups, and Redis/MySQL/Kafka HA settings

@@ -15,10 +15,12 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -51,7 +53,12 @@ public class SeckillProductServiceImpl implements SeckillProductService {
         // 先从缓存获取
         Object cachedData = redisTemplate.opsForValue().get("seckill:product:list");
         if (cachedData != null) {
-            return JsonUtil.parseArray(cachedData.toString(), SeckillProductDTO.class);
+            List<SeckillProductDTO> cachedProducts =
+                    JsonUtil.parseArray(cachedData.toString(), SeckillProductDTO.class);
+            if (cachedProducts != null) {
+                return cachedProducts;
+            }
+            redisTemplate.delete("seckill:product:list");
         }
 
         // 从数据库获取
@@ -78,7 +85,12 @@ public class SeckillProductServiceImpl implements SeckillProductService {
         // 从缓存获取
         Object cachedData = redisTemplate.opsForValue().get(cacheKey);
         if (cachedData != null) {
-            return JsonUtil.parseObject(cachedData.toString(), SeckillProductDTO.class);
+            SeckillProductDTO cachedProduct =
+                    JsonUtil.parseObject(cachedData.toString(), SeckillProductDTO.class);
+            if (cachedProduct != null) {
+                return cachedProduct;
+            }
+            redisTemplate.delete(cacheKey);
         }
 
         // 从数据库获取
@@ -101,37 +113,95 @@ public class SeckillProductServiceImpl implements SeckillProductService {
     }
 
     @Override
+    public BigDecimal getSeckillPrice(Long productId) {
+        SeckillProduct product = seckillProductMapper.selectById(productId);
+        if (product == null || (product.getDeleted() != null && product.getDeleted() != 0)
+                || product.getSeckillPrice() == null
+                || product.getSeckillPrice().compareTo(BigDecimal.ZERO) <= 0) {
+            throw SeckillException.invalidParameter("商品秒杀价不可用");
+        }
+        return product.getSeckillPrice();
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean decreaseStock(Long productId, Integer quantity, Long orderId) {
-        if (quantity <= 0) {
-            throw SeckillException.invalidParameter("数量必须大于0");
+        if (productId == null || productId <= 0 || quantity == null || quantity <= 0
+                || orderId == null || orderId <= 0) {
+            throw SeckillException.invalidParameter("商品、数量或订单参数无效");
         }
 
+        StockChangeLog previous = findOrderStockChange(orderId, 1);
+        if (previous != null) {
+            if (!productId.equals(previous.getProductId()) || !quantity.equals(previous.getChangeQuantity())) {
+                throw SeckillException.invalidParameter("订单库存扣减参数不一致");
+            }
+            return true;
+        }
+
+        String stockKey = SeckillConstants.PRODUCT_STOCK_KEY + productId;
+        boolean redisDecremented = false;
         try {
             // 第一步：Redis快速路径 (原子Lua脚本)
-            String stockKey = SeckillConstants.PRODUCT_STOCK_KEY + productId;
-            Long luaRes = redisLuaService.decr(stockKey, quantity);
+            Long luaRes = redisLuaService.decrForOrder(stockKey, quantity, orderId);
 
             if (luaRes == null) {
                 throw SeckillException.systemError("库存服务异常");
             }
 
             if (luaRes == -2L) {
-                // stock key missing
+                throw SeckillException.systemError("库存缓存未初始化");
+            }
+
+            if (luaRes == -3L) {
+                throw SeckillException.invalidParameter("订单库存扣减参数不一致");
+            }
+
+            if (luaRes == -1L) {
                 throw SeckillException.stockInsufficient();
             }
 
             if (luaRes < 0) {
-                // Redis库存不足
-                throw SeckillException.stockInsufficient();
+                throw SeckillException.systemError("库存扣减脚本返回未知结果");
             }
+            redisDecremented = true;
 
             // 第二步：库存预警检查
             SeckillProduct product = seckillProductMapper.selectById(productId);
             if (product == null) {
-                // 回滚Redis
-                redisLuaService.incr(stockKey, quantity);
+                redisDecremented = false;
+                rollbackRedisDebit(stockKey, quantity, orderId, null);
                 throw SeckillException.invalidParameter("商品不存在");
+            }
+            LocalDateTime now = LocalDateTime.now();
+            if (product.getStartTime() == null || product.getEndTime() == null
+                    || now.isBefore(product.getStartTime()) || now.isAfter(product.getEndTime())) {
+                redisDecremented = false;
+                rollbackRedisDebit(stockKey, quantity, orderId, null);
+                if (product.getStartTime() != null && now.isBefore(product.getStartTime())) {
+                    throw SeckillException.seckillNotStart();
+                }
+                throw SeckillException.seckillEnded();
+            }
+            if (product.getDeleted() != null && product.getDeleted() != 0) {
+                redisDecremented = false;
+                rollbackRedisDebit(stockKey, quantity, orderId, null);
+                throw SeckillException.invalidParameter("商品已下架");
+            }
+            if (product.getStatus() != null
+                    && product.getStatus() != SeckillConstants.SECKILL_STATUS_IN_PROGRESS) {
+                redisDecremented = false;
+                rollbackRedisDebit(stockKey, quantity, orderId, null);
+                if (product.getStatus() == SeckillConstants.SECKILL_STATUS_NOT_START) {
+                    throw SeckillException.seckillNotStart();
+                }
+                if (product.getStatus() == SeckillConstants.SECKILL_STATUS_ENDED) {
+                    throw SeckillException.seckillEnded();
+                }
+                if (product.getStatus() == SeckillConstants.SECKILL_STATUS_SOLD_OUT) {
+                    throw SeckillException.stockInsufficient();
+                }
+                throw SeckillException.invalidParameter("秒杀商品状态无效");
             }
 
             int warningStock = (int) (product.getInitialStock() * 
@@ -147,8 +217,14 @@ public class SeckillProductServiceImpl implements SeckillProductService {
             );
 
             if (updateCount == 0) {
-                // 数据库更新失败（版本号不匹配或库存不足），回滚Redis
-                redisLuaService.incr(stockKey, quantity);
+                StockChangeLog concurrentDebit = findOrderStockChange(orderId, 1);
+                if (concurrentDebit != null
+                        && productId.equals(concurrentDebit.getProductId())
+                        && quantity.equals(concurrentDebit.getChangeQuantity())) {
+                    return true;
+                }
+                redisDecremented = false;
+                rollbackRedisDebit(stockKey, quantity, orderId, null);
                 throw SeckillException.stockInsufficient();
             }
 
@@ -162,8 +238,17 @@ public class SeckillProductServiceImpl implements SeckillProductService {
             return true;
 
         } catch (SeckillException e) {
+            if (redisDecremented) {
+                rollbackRedisDebit(stockKey, quantity, orderId, e);
+            }
             throw e;
         } catch (Exception e) {
+            if (redisDecremented) {
+                StockChangeLog committedDebit = findOrderStockChange(orderId, 1);
+                if (committedDebit == null) {
+                    rollbackRedisDebit(stockKey, quantity, orderId, e);
+                }
+            }
             log.error("库存扣减异常：productId={}, quantity={}", productId, quantity, e);
             throw SeckillException.systemError("库存扣减失败，请稍后重试");
         }
@@ -171,19 +256,48 @@ public class SeckillProductServiceImpl implements SeckillProductService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public boolean restoreStock(Long productId, Integer quantity) {
-        try {
-            // 恢复Redis库存
-            String stockKey = SeckillConstants.PRODUCT_STOCK_KEY + productId;
-            redisLuaService.incr(stockKey, quantity);
+    public boolean restoreStock(Long productId, Integer quantity, Long orderId) {
+        if (productId == null || productId <= 0 || quantity == null || quantity <= 0
+                || orderId == null || orderId <= 0) {
+            throw SeckillException.invalidParameter("商品、数量或订单参数无效");
+        }
 
+        StockChangeLog restored = findOrderStockChange(orderId, 2);
+        if (restored != null) {
+            if (!productId.equals(restored.getProductId()) || !quantity.equals(restored.getChangeQuantity())) {
+                throw SeckillException.invalidParameter("订单库存恢复参数不一致");
+            }
+            return true;
+        }
+
+        StockChangeLog debit = findOrderStockChange(orderId, 1);
+        if (debit == null) {
+            Long restoredStock = redisLuaService.rollbackOrderDecr(
+                    SeckillConstants.PRODUCT_STOCK_KEY + productId, quantity, orderId);
+            if (restoredStock == null || restoredStock < 0) {
+                throw SeckillException.systemError("Redis库存预留回滚失败");
+            }
+            return true;
+        }
+        if (!productId.equals(debit.getProductId()) || !quantity.equals(debit.getChangeQuantity())) {
+            throw SeckillException.invalidParameter("订单库存扣减参数不一致");
+        }
+
+        try {
             // 恢复数据库库存
             int updateCount = seckillProductMapper.increaseStock(productId, quantity);
 
             if (updateCount > 0) {
                 SeckillProduct product = seckillProductMapper.selectById(productId);
                 recordStockChange(productId, quantity, product.getCurrentStock() - quantity,
-                    product.getCurrentStock(), 2, null);
+                    product.getCurrentStock(), 2, orderId);
+
+                // Redis is updated only after the database accepts the compensating operation.
+                String stockKey = SeckillConstants.PRODUCT_STOCK_KEY + productId;
+                Long redisStock = redisLuaService.restoreForOrder(stockKey, quantity, orderId);
+                if (redisStock == null || redisStock < 0) {
+                    throw SeckillException.systemError("Redis库存恢复失败");
+                }
 
                 log.info("库存恢复成功：productId={}, quantity={}", productId, quantity);
                 return true;
@@ -196,41 +310,85 @@ public class SeckillProductServiceImpl implements SeckillProductService {
         }
     }
 
+    private StockChangeLog findOrderStockChange(Long orderId, Integer changeType) {
+        return stockChangeLogMapper.selectOne(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<StockChangeLog>()
+                        .eq(StockChangeLog::getOrderId, orderId)
+                        .eq(StockChangeLog::getChangeType, changeType)
+                        .last("LIMIT 1")
+        );
+    }
+
+    private void rollbackRedisDebit(String stockKey, Integer quantity, Long orderId, Exception cause) {
+        try {
+            Long restoredStock = redisLuaService.rollbackOrderDecr(stockKey, quantity, orderId);
+            if (restoredStock == null || restoredStock < 0) {
+                throw new IllegalStateException("Redis debit rollback returned an invalid stock value");
+            }
+        } catch (Exception rollbackException) {
+            if (cause != null) {
+                cause.addSuppressed(rollbackException);
+            }
+            log.error("Redis库存扣减回滚失败: orderId={}, stockKey={}", orderId, stockKey, rollbackException);
+            throw SeckillException.systemError("库存回滚失败，需人工核对");
+        }
+    }
+
     @Override
+    @Scheduled(initialDelayString = "${seckill.product.cache-warmup-initial-delay:1000}",
+            fixedDelayString = "${seckill.product.cache-warmup-delay:60000}")
     public void warmUpCache() {
         log.info("开始预热缓存...");
         try {
             List<SeckillProduct> products = seckillProductMapper.selectAllSeckillProducts();
+            List<SeckillProductDTO> productDtos = products.stream()
+                    .map(this::convertToDTO)
+                    .collect(Collectors.toList());
 
-            for (SeckillProduct product : products) {
+            for (int i = 0; i < products.size(); i++) {
+                SeckillProduct product = products.get(i);
                 // 预热商品信息缓存
                 String productKey = SeckillConstants.SECKILL_PRODUCT_KEY + product.getId();
                 redisTemplate.opsForValue().set(
                     productKey,
-                    JsonUtil.toJsonString(convertToDTO(product)),
+                    JsonUtil.toJsonString(productDtos.get(i)),
                     SeckillConstants.CACHE_EXPIRE_HOURS,
                     TimeUnit.HOURS
                 );
 
                 // 预热库存缓存
                 String stockKey = SeckillConstants.PRODUCT_STOCK_KEY + product.getId();
-                redisTemplate.opsForValue().set(
+                redisTemplate.opsForValue().setIfAbsent(
                     stockKey,
                     String.valueOf(product.getCurrentStock()),
                     SeckillConstants.CACHE_EXPIRE_HOURS,
                     TimeUnit.HOURS
                 );
+                redisTemplate.expire(
+                        stockKey,
+                        SeckillConstants.CACHE_EXPIRE_HOURS,
+                        TimeUnit.HOURS
+                );
             }
+            redisTemplate.opsForValue().set(
+                    "seckill:product:list",
+                    JsonUtil.toJsonString(productDtos),
+                    SeckillConstants.CACHE_EXPIRE_HOURS,
+                    TimeUnit.HOURS
+            );
 
             log.info("缓存预热完成，共预热 {} 个商品", products.size());
         } catch (Exception e) {
             log.error("缓存预热失败", e);
+            throw SeckillException.systemError("缓存预热失败");
         }
     }
 
     @Override
+    @Scheduled(fixedDelayString = "${seckill.product.status-refresh-delay:30000}")
     public void refreshSeckillStatus() {
-        // TODO: 定时刷新秒杀商品的状态
+        int updated = seckillProductMapper.refreshSeckillStatus();
+        log.info("秒杀活动状态刷新完成: updated={}", updated);
     }
 
     /**
@@ -290,21 +448,17 @@ public class SeckillProductServiceImpl implements SeckillProductService {
     private void recordStockChange(Long productId, Integer quantity,
                                     Integer stockBefore, Integer stockAfter,
                                     Integer changeType, Long orderId) {
-        try {
-            StockChangeLog log = StockChangeLog.builder()
-                .productId(productId)
-                .changeType(changeType)
-                .changeQuantity(quantity)
-                .stockBefore(stockBefore)
-                .stockAfter(stockAfter)
-                .orderId(orderId)
-                .operator("SYSTEM")
-                .createTime(LocalDateTime.now())
-                .build();
+        StockChangeLog log = StockChangeLog.builder()
+            .productId(productId)
+            .changeType(changeType)
+            .changeQuantity(quantity)
+            .stockBefore(stockBefore)
+            .stockAfter(stockAfter)
+            .orderId(orderId)
+            .operator("SYSTEM")
+            .createTime(LocalDateTime.now())
+            .build();
 
-            stockChangeLogMapper.insert(log);
-        } catch (Exception e) {
-            logger.warn("记录库存变更日志失败", e);
-        }
+        stockChangeLogMapper.insert(log);
     }
 }

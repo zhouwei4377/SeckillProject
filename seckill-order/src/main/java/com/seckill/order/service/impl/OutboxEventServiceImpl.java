@@ -25,12 +25,19 @@ public class OutboxEventServiceImpl implements OutboxEventService {
         if (aggregateType == null || aggregateId == null || eventType == null) {
             throw new IllegalArgumentException("outbox event metadata cannot be null");
         }
+        if (outboxEventMapper.countByAggregateAndType(aggregateType, aggregateId, eventType) > 0) {
+            return;
+        }
 
         OutboxEvent event = new OutboxEvent();
         event.setAggregateType(aggregateType);
         event.setAggregateId(aggregateId);
         event.setEventType(eventType);
-        event.setPayload(JsonUtil.toJsonString(payload));
+        String serializedPayload = JsonUtil.toJsonString(payload);
+        if (serializedPayload == null) {
+            throw new IllegalStateException("outbox payload serialization failed");
+        }
+        event.setPayload(serializedPayload);
         event.setStatus(0);
         event.setRetries(0);
         event.setCreatedAt(LocalDateTime.now());
@@ -41,6 +48,11 @@ public class OutboxEventServiceImpl implements OutboxEventService {
     @Override
     public List<OutboxEvent> fetchPendingEvents(int limit) {
         return outboxEventMapper.selectPendingByStatus(0, limit);
+    }
+
+    @Override
+    public List<OutboxEvent> fetchFailedEvents(int limit) {
+        return outboxEventMapper.selectFailed(Math.max(1, Math.min(limit, 100)));
     }
 
     @Override
@@ -69,8 +81,8 @@ public class OutboxEventServiceImpl implements OutboxEventService {
         if (event == null) {
             return;
         }
-        event.setStatus(2);
         event.setRetries(event.getRetries() == null ? 1 : event.getRetries() + 1);
+        event.setStatus(event.getRetries() >= 8 ? 2 : 0);
         event.setUpdatedAt(LocalDateTime.now());
         event.setLastError(error == null ? "unknown" : error.substring(0, Math.min(error.length(), 255)));
         outboxEventMapper.updateById(event);

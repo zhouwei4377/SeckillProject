@@ -11,7 +11,6 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
-import java.time.LocalDateTime;
 import java.util.Map;
 
 @Slf4j
@@ -70,9 +69,15 @@ public class PaymentEventConsumer {
                 return;
             }
 
-            dbOrder.setStatus(SeckillConstants.ORDER_STATUS_PAID);
-            dbOrder.setPaymentTime(LocalDateTime.now());
-            seckillOrderMapper.updateById(dbOrder);
+            if (dbOrder.getStatus() != SeckillConstants.ORDER_STATUS_PENDING) {
+                log.error("支付已成功但订单状态非待支付，请人工核查退款: orderId={}, status={}",
+                        orderId, dbOrder.getStatus());
+                return;
+            }
+            if (seckillOrderMapper.markPendingPaid(orderId) == 0) {
+                log.error("支付已成功但订单状态发生并发变化，请人工核查退款: orderId={}", orderId);
+                return;
+            }
             log.info("订单已标记为已支付，orderId={}", orderId);
         } catch (Exception e) {
             log.error("处理支付成功事件异常", e);

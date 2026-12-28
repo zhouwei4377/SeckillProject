@@ -2,6 +2,7 @@ package com.seckill.common.util;
 
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.JSONWriter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
@@ -33,7 +34,7 @@ public class JsonUtil {
      */
     public static String toJsonStringPretty(Object obj) {
         try {
-            return JSON.toJSONString(obj, true);
+            return JSON.toJSONString(obj, JSONWriter.Feature.PrettyFormat);
         } catch (Exception e) {
             log.warn("JSON序列化失败: {}", obj, e);
             return null;

@@ -4,6 +4,7 @@ import com.seckill.product.dto.SeckillProductDTO;
 import com.seckill.product.entity.SeckillProduct;
 
 import java.util.List;
+import java.math.BigDecimal;
 
 /**
  * 秒杀商品服务接口
@@ -19,6 +20,8 @@ public interface SeckillProductService {
      * 获取秒杀商品详情
      */
     SeckillProductDTO getSeckillProductDetail(Long productId);
+
+    BigDecimal getSeckillPrice(Long productId);
     
     /**
      * 扣减库存 (Redis原子操作)
@@ -28,7 +31,7 @@ public interface SeckillProductService {
     /**
      * 恢复库存 (订单取消时调用)
      */
-    boolean restoreStock(Long productId, Integer quantity);
+    boolean restoreStock(Long productId, Integer quantity, Long orderId);
     
     /**
      * 预热缓存 (服务启动时调用)

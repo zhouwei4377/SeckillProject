@@ -1,6 +1,14 @@
 # 生产就绪健康检查与运行手册
 
+> 本文包含上线建议，不代表仓库已全部实现或已通过生产验收。当前仍需完成支付退款闭环、监控告警、真实环境压测及故障演练。
+
+## 库存幂等约束迁移
+
+部署支持按 `order_id` 幂等扣减/回补的版本前，先备份商品库，检查并处理 `t_stock_change_log` 中重复的非空 `(order_id, change_type)` 记录，再执行 `docs/database/seckill_stock_idempotency.sql`。订单库如已创建 Outbox 表，也需先处理重复的 `(aggregate_type, aggregate_id, event_type)` 记录，再执行 `docs/database/seckill_order_outbox_idempotency.sql`。新建环境使用 `docs/database/seckill_db_init.sql` 初始化。当前仓库尚未接入自动迁移执行器，这些 SQL 必须由部署流程显式执行。
+
 ## 1. Actuator / healthz
+
+The order service's DLQ inspection/replay endpoints require `ADMIN_API_TOKEN`. Store a long random value in the deployment secret manager and send it via the `X-Admin-Token` header. Internal order-to-product endpoints require a shared `SECKILL_INTERNAL_TOKEN`, sent via `X-Internal-Token`; it must be set to the same secret in both services. If either token is unset, the protected endpoints return `503`.
 
 生产建议在每个微服务都加上 Spring Boot Actuator，并且设置一个健康检查 endpoint。
 
@@ -115,8 +123,10 @@ MDC.put("requestId", requestId);
    - Redis host / port / password
    - Kafka bootstrap servers
    - Nacos discovery / config
-2. 执行数据库 migration：
-   `mvn flyway:migrate`（若使用 flyway）
+2. 备份数据库并显式执行 SQL migration。仓库当前未配置 Flyway 自动执行：
+   - 新环境先执行 `docs/database/seckill_db_init.sql`
+   - 按顺序执行订单库 `seckill-order/src/main/resources/db/migration/V1__prod_ready.sql` 和 `V2__prod_dedup_and_callback_log.sql`
+   - 按“库存幂等约束迁移”一节执行库存、Outbox 唯一约束 SQL
 3. 启动服务顺序：
    - Nacos
    - MySQL

@@ -11,6 +11,12 @@ spring:
 server:
   port: ${ORDER_PORT:8082}
 
+seckill:
+  admin:
+    token: ${ADMIN_API_TOKEN:}
+  internal:
+    token: ${SECKILL_INTERNAL_TOKEN:}
+
 kafka:
   bootstrap-servers: ${KAFKA_BOOTSTRAP:prod-kafka-1:9092}
 

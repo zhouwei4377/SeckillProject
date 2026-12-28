@@ -3,25 +3,28 @@ package com.seckill.order.service.impl;
 import com.seckill.common.constant.SeckillConstants;
 import com.seckill.common.exception.SeckillException;
 import com.seckill.common.util.IdGenerator;
-import com.seckill.common.util.JsonUtil;
 import com.seckill.order.dto.ParticipateSecKillRequest;
 import com.seckill.order.dto.SeckillOrderDTO;
 import com.seckill.order.entity.SeckillOrder;
 import com.seckill.order.mapper.SeckillOrderMapper;
 import com.seckill.order.service.SeckillOrderService;
+import com.seckill.order.service.OutboxEventService;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.HttpStatusCodeException;
+import org.springframework.http.HttpStatus;
 
 import javax.annotation.Resource;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -33,6 +36,18 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class SeckillOrderServiceImpl implements SeckillOrderService {
 
+    private static final DefaultRedisScript<Long> USER_ATTEMPT_LIMIT_SCRIPT;
+
+    static {
+        USER_ATTEMPT_LIMIT_SCRIPT = new DefaultRedisScript<>();
+        USER_ATTEMPT_LIMIT_SCRIPT.setResultType(Long.class);
+        USER_ATTEMPT_LIMIT_SCRIPT.setScriptText(
+                "local count = redis.call('INCR', KEYS[1]); " +
+                "if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; " +
+                "return count"
+        );
+    }
+
     @Resource
     private SeckillOrderMapper seckillOrderMapper;
 
@@ -43,55 +58,75 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
     private RedissonClient redissonClient;
 
     @Resource
-    private KafkaTemplate<String, String> kafkaTemplate;
-
-    @Resource
     private RestTemplate restTemplate;
 
+    @Resource
+    private OutboxEventService outboxEventService;
+
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public SeckillOrderDTO participateInSeckill(ParticipateSecKillRequest request) {
-        // 参数验证
         validateRequest(request);
 
         Long userId = request.getUserId();
         Long productId = request.getProductId();
         Integer quantity = request.getQuantity();
-
+        RLock lock = redissonClient.getLock(SeckillConstants.ORDER_LOCK_KEY + userId + ":"
+                + productId);
+        boolean acquired = false;
         try {
-            // 第一步：检查幂等性 (防需重帐)
-            if (!ensureIdempotency(userId, productId, request.getRequestId())) {
-                throw SeckillException.duplicateRequest();
+            acquired = lock.tryLock(5, TimeUnit.SECONDS);
+            if (!acquired) {
+                SeckillOrder concurrent = findByRequestId(userId, productId, request.getRequestId());
+                if (concurrent != null) {
+                    return completeExistingOrder(concurrent);
+                }
+                throw SeckillException.systemError("相同请求正在处理中，请稍后重试");
             }
 
-            // 第二步：检查用户是否超过秒杀限制
+            SeckillOrder existing = findByRequestId(userId, productId, request.getRequestId());
+            if (existing != null) {
+                return completeExistingOrder(existing);
+            }
+            if (seckillOrderMapper.countUserProductOrders(userId, productId) > 0) {
+                throw SeckillException.duplicateRequest();
+            }
             if (!checkUserSeckillLimit(userId)) {
                 throw SeckillException.rateLimitExceeded();
             }
 
-            // 第三步：扣减库存 (调用商品服务)
-            boolean decreaseStockSuccess = decreaseStockRemotely(productId, quantity);
-            if (!decreaseStockSuccess) {
+            SeckillOrder order = createOrder(userId, productId, quantity, request.getRequestId());
+            if (!decreaseStockRemotely(productId, quantity, order.getId())) {
+                cancelPendingOrderAfterStockFailure(order);
                 throw SeckillException.stockInsufficient();
             }
-
-            // 第四步：创建订单
-            SeckillOrder order = createOrder(userId, productId, quantity);
-
-            // 第五步：发送消息氺列 (异步处理)
             publishOrderCreatedEvent(order);
-
             log.info("秒杀订单创建成功: userId={}, productId={}, orderNo={}",
-                userId, productId, order.getOrderNo());
-
+                    userId, productId, order.getOrderNo());
             return convertToDTO(order);
-
         } catch (SeckillException e) {
             throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw SeckillException.systemError("秒杀请求被中断，请稍后重试");
         } catch (Exception e) {
             log.error("秒杀订单创建异常: userId={}, productId={}", userId, productId, e);
             throw SeckillException.systemError("秒杀失败，请稍后重试");
+        } finally {
+            if (acquired && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
+    }
+
+    private SeckillOrderDTO completeExistingOrder(SeckillOrder order) {
+        if (order.getStatus() == SeckillConstants.ORDER_STATUS_PENDING) {
+            if (!decreaseStockRemotely(order.getProductId(), order.getQuantity(), order.getId())) {
+                cancelPendingOrderAfterStockFailure(order);
+                return convertToDTO(seckillOrderMapper.selectById(order.getId()));
+            }
+            publishOrderCreatedEvent(order);
+        }
+        return convertToDTO(order);
     }
 
     @Override
@@ -123,26 +158,36 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
             throw SeckillException.invalidParameter("订单不存在");
         }
 
-        // 只有待支付订单才能取消
+        if (order.getStatus() == SeckillConstants.ORDER_STATUS_CANCELLED) {
+            return true;
+        }
         if (order.getStatus() != SeckillConstants.ORDER_STATUS_PENDING) {
             throw SeckillException.invalidParameter("仅待支付订单可以取消");
         }
 
         try {
-            // 恢复库存
-            restoreStockRemotely(order.getProductId(), order.getQuantity());
+            if (seckillOrderMapper.markPendingCancelled(orderId) == 0) {
+                SeckillOrder latest = seckillOrderMapper.selectById(orderId);
+                if (latest != null && latest.getStatus() == SeckillConstants.ORDER_STATUS_CANCELLED) {
+                    return true;
+                }
+                throw SeckillException.invalidParameter("订单状态已变化，无法取消");
+            }
 
-            // 更新订单状态
+            if (!restoreStockRemotely(order.getProductId(), order.getQuantity(), order.getId())) {
+                throw SeckillException.systemError("库存恢复尚未完成");
+            }
+
             order.setStatus(SeckillConstants.ORDER_STATUS_CANCELLED);
             order.setCancelTime(LocalDateTime.now());
-            seckillOrderMapper.updateById(order);
-
-            // 发送订单取消事件
             publishOrderCancelledEvent(order);
 
             log.info("订单取消成功: orderId={}, orderNo={}", orderId, order.getOrderNo());
             return true;
 
+        } catch (SeckillException e) {
+            log.error("订单取消异常: orderId={}", orderId, e);
+            throw e;
         } catch (Exception e) {
             log.error("订单取消异常: orderId={}", orderId, e);
             throw SeckillException.systemError("订单取消失败");
@@ -158,7 +203,9 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
         com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SeckillOrder> wrapper =
             new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SeckillOrder>()
                 .eq(SeckillOrder::getStatus, SeckillConstants.ORDER_STATUS_PENDING)
-                .lt(SeckillOrder::getCreateTime, expiredTime);
+                .lt(SeckillOrder::getCreateTime, expiredTime)
+                .orderByAsc(SeckillOrder::getCreateTime)
+                .last("LIMIT 500");
 
         java.util.List<SeckillOrder> expiredOrders = seckillOrderMapper.selectList(wrapper);
 
@@ -191,78 +238,65 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
         if (request.getQuantity() == null || request.getQuantity() <= 0) {
             throw SeckillException.invalidParameter("数量无效");
         }
+        if (request.getRequestId() == null || request.getRequestId().trim().isEmpty()) {
+            throw SeckillException.invalidParameter("请求唯一ID不能为空");
+        }
     }
 
-    /**
-     * 检查幂等性 (防止重复订单)
-     */
-    private boolean ensureIdempotency(Long userId, Long productId, String requestId) {
-        String key = SeckillConstants.USER_PARTICIPATE_KEY + userId + ":" + productId;
-
-        // 检查是否已经申请过
-        Object existingRequestId = redisTemplate.opsForValue().get(key);
-        if (existingRequestId != null) {
-            return false; // 已程氯隔输轨过
-        }
-
-        // 记录本次请求ID (略过一段时间，預設为2分钟)
-        String idToStore = requestId != null ? requestId : IdGenerator.generateUUID();
-        redisTemplate.opsForValue().set(
-            key,
-            idToStore,
-            2,
-            TimeUnit.MINUTES
+    private SeckillOrder findByRequestId(Long userId, Long productId, String requestId) {
+        return seckillOrderMapper.selectOne(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SeckillOrder>()
+                        .eq(SeckillOrder::getUserId, userId)
+                        .eq(SeckillOrder::getProductId, productId)
+                        .eq(SeckillOrder::getRequestId, requestId)
+                        .last("LIMIT 1")
         );
-
-        return true;
     }
 
     /**
      * 检查用户是否超过限制
      */
     private boolean checkUserSeckillLimit(Long userId) {
-        String key = SeckillConstants.USER_SECKILL_ATTEMPT_LIMIT + userId;
-        Object attemptCount = redisTemplate.opsForValue().get(key);
-
-        int count = attemptCount == null ? 0 : Integer.parseInt(attemptCount.toString());
-        if (count >= SeckillConstants.USER_SECKILL_ATTEMPT_LIMIT) {
-            return false; // 超过限制
+        String key = SeckillConstants.USER_RATE_LIMIT_KEY + "seckill:" + userId;
+        Long count = redisTemplate.execute(
+                USER_ATTEMPT_LIMIT_SCRIPT,
+                Collections.singletonList(key),
+                String.valueOf(SeckillConstants.RATE_LIMIT_WINDOW)
+        );
+        if (count == null) {
+            throw SeckillException.systemError("限流服务不可用");
         }
-
-        // 绺驟计沕
-        redisTemplate.opsForValue().increment(key);
-        if (count == 0) {
-            redisTemplate.expire(key, 1, TimeUnit.MINUTES);
-        }
-
-        return true;
+        return count <= SeckillConstants.USER_SECKILL_ATTEMPT_LIMIT;
     }
 
     /**
      * 遠程扣减库存 (调用商品服务内部接口)
      */
-    private boolean decreaseStockRemotely(Long productId, Integer quantity) {
+    private boolean decreaseStockRemotely(Long productId, Integer quantity, Long orderId) {
+        String url = "http://seckill-product/internal/product/{id}/decreaseStock";
+        Map<String, Object> body = new HashMap<>();
+        body.put("quantity", quantity);
+        body.put("orderId", orderId);
         try {
-            String url = "http://seckill-product/internal/product/{id}/decreaseStock";
-            Map<String, Object> body = new HashMap<>();
-            body.put("quantity", quantity);
-            body.put("orderId", null);
             Boolean result = restTemplate.postForObject(url, body, Boolean.class, productId);
             return Boolean.TRUE.equals(result);
-        } catch (Exception e) {
-            log.error("远程扣减库存失败: productId={}, quantity={}", productId, quantity, e);
-            return false;
+        } catch (HttpStatusCodeException e) {
+            if (e.getStatusCode() == HttpStatus.CONFLICT || e.getStatusCode() == HttpStatus.BAD_REQUEST) {
+                return false;
+            }
+            throw e;
         }
     }
 
     /**
      * 遠程恢复库存 (调用商品服务内部接口)
      */
-    private boolean restoreStockRemotely(Long productId, Integer quantity) {
+    private boolean restoreStockRemotely(Long productId, Integer quantity, Long orderId) {
         try {
             String url = "http://seckill-product/internal/product/{id}/restoreStock";
             Map<String, Object> body = new HashMap<>();
             body.put("quantity", quantity);
+            body.put("orderId", orderId);
             Boolean result = restTemplate.postForObject(url, body, Boolean.class, productId);
             return Boolean.TRUE.equals(result);
         } catch (Exception e) {
@@ -274,15 +308,15 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
     /**
      * 创建订单
      */
-    private SeckillOrder createOrder(Long userId, Long productId, Integer quantity) {
-        // TODO: 从商品服务获取商品秒杀价
-        BigDecimal seckillPrice = new BigDecimal("99.99");
+    private SeckillOrder createOrder(Long userId, Long productId, Integer quantity, String requestId) {
+        BigDecimal seckillPrice = getSeckillPrice(productId);
         BigDecimal totalPrice = seckillPrice.multiply(new BigDecimal(quantity));
 
         SeckillOrder order = SeckillOrder.builder()
             .orderNo(IdGenerator.generateOrderId())
             .userId(userId)
             .productId(productId)
+            .requestId(requestId)
             .quantity(quantity)
             .seckillPrice(seckillPrice)
             .totalPrice(totalPrice)
@@ -296,28 +330,44 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
         return order;
     }
 
+    private BigDecimal getSeckillPrice(Long productId) {
+        String url = "http://seckill-product/internal/product/{id}/seckillPrice";
+        BigDecimal price = restTemplate.getForObject(url, BigDecimal.class, productId);
+        if (price == null || price.compareTo(BigDecimal.ZERO) <= 0) {
+            throw SeckillException.systemError("商品秒杀价不可用");
+        }
+        return price;
+    }
+
+    private void cancelPendingOrderAfterStockFailure(SeckillOrder order) {
+        if (order == null || order.getId() == null) {
+            return;
+        }
+        seckillOrderMapper.markPendingCancelled(order.getId());
+    }
+
     /**
      * 发布订单创建次次事件
      */
     private void publishOrderCreatedEvent(SeckillOrder order) {
-        try {
-            String message = JsonUtil.toJsonString(order);
-            kafkaTemplate.send(SeckillConstants.TOPIC_ORDER_CREATE, message);
-        } catch (Exception e) {
-            log.warn("发布订单创建事件失败: orderId={}", order.getId(), e);
-        }
+        outboxEventService.publish(
+                "SECKILL_ORDER",
+                String.valueOf(order.getId()),
+                SeckillConstants.TOPIC_ORDER_CREATE,
+                order
+        );
     }
 
     /**
      * 发布订单取消事件
      */
     private void publishOrderCancelledEvent(SeckillOrder order) {
-        try {
-            String message = JsonUtil.toJsonString(order);
-            kafkaTemplate.send(SeckillConstants.TOPIC_ORDER_CANCEL, message);
-        } catch (Exception e) {
-            log.warn("发布订单取消事件失败: orderId={}", order.getId(), e);
-        }
+        outboxEventService.publish(
+                "SECKILL_ORDER",
+                String.valueOf(order.getId()),
+                SeckillConstants.TOPIC_ORDER_CANCEL,
+                order
+        );
     }
 
     /**

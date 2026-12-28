@@ -44,6 +44,11 @@ public class SeckillOrder implements Serializable {
      * 商品ID
      */
     private Long productId;
+
+    /**
+     * 客户端幂等请求ID
+     */
+    private String requestId;
     
     /**
      * 订单数量

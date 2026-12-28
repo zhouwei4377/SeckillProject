@@ -6,7 +6,9 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import javax.validation.constraints.Min;
+import javax.validation.constraints.NotBlank;
 import javax.validation.constraints.NotNull;
+import javax.validation.constraints.Size;
 import java.io.Serializable;
 
 /**
@@ -42,5 +44,7 @@ public class ParticipateSecKillRequest implements Serializable {
     /**
      * 请求唯一ID (用于幂等性)
      */
+    @NotBlank(message = "请求唯一ID不能为空")
+    @Size(max = 128, message = "请求唯一ID长度不能超过128")
     private String requestId;
 }

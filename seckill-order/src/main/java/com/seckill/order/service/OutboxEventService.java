@@ -10,6 +10,8 @@ public interface OutboxEventService {
 
     List<OutboxEvent> fetchPendingEvents(int limit);
 
+    List<OutboxEvent> fetchFailedEvents(int limit);
+
     void markSent(Long outboxId);
 
     void markFailed(Long outboxId, String error);
