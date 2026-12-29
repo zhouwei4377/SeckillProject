@@ -84,6 +84,7 @@ public class SeckillConstants {
     public static final String TOPIC_ORDER_CREATE = "seckill.order.create";
     public static final String TOPIC_ORDER_CANCEL = "seckill.order.cancel";
     public static final String TOPIC_PAYMENT_SUCCESS = "seckill.payment.success";
+    public static final String TOPIC_PAYMENT_FAILED = "seckill.payment.failed";
     public static final String TOPIC_STOCK_UPDATE = "seckill.stock.update";
     
     // Kafka 消费者组

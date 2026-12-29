@@ -7,6 +7,7 @@ import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestTemplate;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
@@ -22,10 +23,9 @@ public class StockJobHandler {
     
     @Resource
     private RedisTemplate<String, Object> redisTemplate;
-    
-    // TODO: 注入商品服务
-    // @Resource
-    // private SeckillProductService seckillProductService;
+
+    @Resource
+    private RestTemplate restTemplate;
     
     /**
      * 库存数据同步任务
@@ -124,7 +124,8 @@ public class StockJobHandler {
             // 2. 将库存数据加载到Redis缓存
             // 3. 验证缓存数据是否完整
             
-            // seckillProductService.warmUpCache();
+            restTemplate.postForObject(
+                "http://seckill-product/seckill/product/warmup", null, Object.class);
             
             long executeTime = System.currentTimeMillis() - startTime;
             

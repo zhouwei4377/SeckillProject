@@ -24,6 +24,10 @@ spring:
       acks: all
       retries: 3
 
+seckill:
+  internal:
+    token: ${SECKILL_INTERNAL_TOKEN:}
+
 xxl:
   job:
     admin:

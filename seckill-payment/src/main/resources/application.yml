@@ -32,6 +32,10 @@ spring:
       acks: all
       retries: 3
 
+seckill:
+  internal:
+    token: ${SECKILL_INTERNAL_TOKEN:}
+
 mybatis-plus:
   mapper-locations: classpath*:mapper/**/*.xml
   type-aliases-package: com.seckill.payment.entity

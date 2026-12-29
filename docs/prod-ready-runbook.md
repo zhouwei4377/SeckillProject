@@ -8,7 +8,7 @@
 
 ## 1. Actuator / healthz
 
-The order service's DLQ inspection/replay endpoints require `ADMIN_API_TOKEN`. Store a long random value in the deployment secret manager and send it via the `X-Admin-Token` header. Internal order-to-product endpoints require a shared `SECKILL_INTERNAL_TOKEN`, sent via `X-Internal-Token`; it must be set to the same secret in both services. If either token is unset, the protected endpoints return `503`.
+The order service's DLQ inspection/replay endpoints require `ADMIN_API_TOKEN`. Store a long random value in the deployment secret manager and send it via the `X-Admin-Token` header. Internal product/order/payment endpoints require a shared `SECKILL_INTERNAL_TOKEN`, sent via `X-Internal-Token`; configure it consistently for the job, order, product, and payment services. If the token is unset, protected endpoints return `503`.
 
 生产建议在每个微服务都加上 Spring Boot Actuator，并且设置一个健康检查 endpoint。
 

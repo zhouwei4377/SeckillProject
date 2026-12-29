@@ -8,6 +8,7 @@ import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestTemplate;
 
 import javax.annotation.Resource;
 
@@ -21,10 +22,9 @@ public class OrderJobHandler {
     
     @Resource
     private KafkaTemplate<String, String> kafkaTemplate;
-    
-    // TODO: 注入订单服务
-    // @Resource
-    // private SeckillOrderService seckillOrderService;
+
+    @Resource
+    private RestTemplate restTemplate;
     
     /**
      * 订单超时自动取消任务
@@ -38,10 +38,9 @@ public class OrderJobHandler {
         try {
             long startTime = System.currentTimeMillis();
             
-            // TODO: 调用订单服务取消超时订单
-            // int cancelCount = seckillOrderService.cancelExpiredOrders();
-            
-            int cancelCount = 0; // 临时值
+            Integer result = restTemplate.postForObject(
+                "http://seckill-order/internal/order/cancelExpired", null, Integer.class);
+            int cancelCount = result == null ? 0 : result;
             
             long executeTime = System.currentTimeMillis() - startTime;
             

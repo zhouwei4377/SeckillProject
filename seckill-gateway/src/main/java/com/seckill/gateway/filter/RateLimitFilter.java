@@ -10,9 +10,12 @@ import org.springframework.stereotype.Component;
 
 import com.netflix.zuul.ZuulFilter;
 import com.netflix.zuul.context.RequestContext;
+import org.springframework.data.redis.core.RedisTemplate;
 
 import javax.servlet.http.HttpServletRequest;
+import javax.annotation.Resource;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Zuul 限流过滤器
@@ -21,6 +24,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Slf4j
 @Component
 public class RateLimitFilter extends ZuulFilter {
+    @Resource
+    private RedisTemplate<String, Object> redisTemplate;
     
     @Override
     public String filterType() {
@@ -90,8 +95,8 @@ public class RateLimitFilter extends ZuulFilter {
      * 检查IP是否在黑名单中
      */
     private boolean isIpBlacklisted(String ip) {
-        // TODO: 从Redis获取黑名单
-        return false;
+        Boolean blacklisted = redisTemplate.opsForSet().isMember(SeckillConstants.IP_BLACKLIST_KEY, ip);
+        return Boolean.TRUE.equals(blacklisted);
     }
     
     /**
@@ -138,6 +143,7 @@ public class RateLimitFilter extends ZuulFilter {
      * 将IP添加到黑名单
      */
     private void addIpToBlacklist(String ip) {
-        // TODO: 将IP添加到Redis黑名单，有效期为1小时
+        redisTemplate.opsForSet().add(SeckillConstants.IP_BLACKLIST_KEY, ip);
+        redisTemplate.expire(SeckillConstants.IP_BLACKLIST_KEY, 1, TimeUnit.HOURS);
     }
 }

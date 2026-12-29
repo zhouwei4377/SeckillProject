@@ -7,6 +7,7 @@ import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestTemplate;
 
 import javax.annotation.Resource;
 
@@ -20,10 +21,9 @@ public class PaymentJobHandler {
     
     @Resource
     private RedisTemplate<String, Object> redisTemplate;
-    
-    // TODO: 注入支付服务
-    // @Resource
-    // private PaymentService paymentService;
+
+    @Resource
+    private RestTemplate restTemplate;
     
     /**
      * 支付超时自动取消任务
@@ -37,10 +37,9 @@ public class PaymentJobHandler {
         try {
             long startTime = System.currentTimeMillis();
             
-            // TODO: 调用支付服务取消超时支付单
-            // int cancelCount = paymentService.cancelExpiredPayments();
-            
-            int cancelCount = 0; // 临时值
+            Integer result = restTemplate.postForObject(
+                "http://seckill-payment/internal/payment/cancelExpired", null, Integer.class);
+            int cancelCount = result == null ? 0 : result;
             
             long executeTime = System.currentTimeMillis() - startTime;
             

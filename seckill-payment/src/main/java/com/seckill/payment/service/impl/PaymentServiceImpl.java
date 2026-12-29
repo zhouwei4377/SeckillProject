@@ -261,7 +261,7 @@ public class PaymentServiceImpl implements PaymentService {
     private void publishPaymentFailedEvent(PaymentRecord record) {
         try {
             String message = JsonUtil.toJsonString(record);
-            // TODO: 发送到支付失败主题
+            kafkaTemplate.send(SeckillConstants.TOPIC_PAYMENT_FAILED, message);
             log.info("发布支付失败事件: paymentId={}", record.getId());
         } catch (Exception e) {
             log.warn("发布支付失败事件异常: paymentId={}", record.getId(), e);
